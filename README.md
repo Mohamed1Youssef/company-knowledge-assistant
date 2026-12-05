@@ -112,4 +112,3 @@ init-db/init.sql  pgvector table (vector(384) + category column)
 seed/             evaluation questions + sample expense claims
 ```
 
-See [IMPROVEMENTS.md](IMPROVEMENTS.md) for the changes made on top of the course version.
