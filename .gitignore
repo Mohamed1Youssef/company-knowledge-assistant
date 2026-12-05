@@ -1,0 +1,20 @@
+# Secrets (.env.example IS committed: names only, no values)
+.env
+.env.*
+!.env.example
+
+# Python
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# Downloaded model cache (FastEmbed, ~65 MB) - re-downloaded automatically
+.fastembed_cache/
+
+# OS / editor / tools
+.DS_Store
+.vscode/
+.postman/
+postman/
+rag_questions.pdf

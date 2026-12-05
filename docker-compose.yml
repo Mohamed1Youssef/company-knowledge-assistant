@@ -1,0 +1,65 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    container_name: cka-db
+    environment:
+      POSTGRES_DB: postgres
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5433:5432"   # host 5433 -> container 5432 (5432 on Windows is taken by local Postgres 18)
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./init-db:/docker-entrypoint-initdb.d
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: cka-app
+    # Default: plain RAG API (app.api:app). Set APP_MODULE=app.agent.mcp_server:app in .env for agent/MCP mode.
+    command: ["sh", "-c", "uvicorn ${APP_MODULE:-app.api:app} --host 0.0.0.0 --port 8000 --reload"]
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env 
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy   # rag.py connects to Redis at import time
+    volumes:
+      - .:/app
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:8000/health || exit 1"]   # curl is installed in the image (wget isn't)
+      interval: 10s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+    restart: unless-stopped
+
+  redis:
+      image: redis/redis-stack:latest
+      container_name: cka-redis
+      ports:
+        - "6379:6379"
+        - "8001:8001"
+      environment:
+        REDIS_ARGS: "--appendonly yes"
+      volumes:
+        - redis-data:/data
+      healthcheck:
+        test: ["CMD", "redis-cli", "ping"]
+        interval: 5s
+        timeout: 3s
+        retries: 10
+volumes:
+  pgdata:
+  redis-data:
+
+  

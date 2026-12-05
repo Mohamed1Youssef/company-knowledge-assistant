@@ -1,0 +1,207 @@
+=====================================================================
+ company-knowledge-assistant  -  Docker & debugging command notes
+ (PowerShell syntax; run from the project root unless noted)
+=====================================================================
+
+---------------------------------------------------------------------
+0. THE SETUP AT A GLANCE
+---------------------------------------------------------------------
+ Container   Service (compose)  What it is                Ports (host -> container)
+ ---------   -----------------  ------------------------  ------------------------
+ cka-db      postgres           Postgres 17 + pgvector    5433 -> 5432
+ cka-app     app                FastAPI + uvicorn (RAG)   8000 -> 8000
+ cka-redis   redis              Redis Stack (cache)       6379 -> 6379, 8001 -> 8001 (RedisInsight UI)
+
+ * Inside Docker, containers reach each other by SERVICE NAME:
+     DATABASE_URL -> ...@postgres:5432/...      (NOT localhost, NOT 5433)
+     REDIS_URL    -> redis://redis:6379
+ * From Windows (pgAdmin, browser, eval script) you use localhost + HOST port:
+     Postgres  localhost:5433  (5432 is taken by the local Windows Postgres 18)
+     App       http://localhost:8000
+     Redis UI  http://localhost:8001
+
+---------------------------------------------------------------------
+1. START / STOP
+---------------------------------------------------------------------
+ (Docker Desktop must be running first. Otherwise you get the error
+  "failed to connect to the docker API at npipe:////./pipe/dockerDesktopLinuxEngine")
+
+ docker compose up -d
+     Create and start all services in the background (-d = detached).
+     First run: builds the app image, creates volumes, runs init-db/init.sql.
+
+ docker compose up -d --build
+     Same, but rebuilds the app image first. Needed after changing
+     requirements.txt or the Dockerfile.
+
+ docker compose stop            Stop containers (data and containers are kept).
+ docker compose start           Start them again.
+
+ docker compose down
+     Stop AND remove the containers + network. Volumes (DB data, redis data) are KEPT.
+
+ docker compose down -v
+     Same + DELETES THE VOLUMES -> the DB is wiped, so init.sql runs again on the
+     next `up` (init.sql only runs on an EMPTY volume). You must re-ingest afterwards.
+     Use this only when you change the table schema (e.g. vector(1536) -> vector(384)).
+
+---------------------------------------------------------------------
+2. CHECKING STATE / LOGS
+---------------------------------------------------------------------
+ docker ps
+ docker ps --format "{{.Names}}: {{.Status}}"
+     List running containers + status (Up / healthy / unhealthy).
+     Note: cka-app shows "unhealthy" because its healthcheck calls /health with
+     wget. That route doesn't exist and wget isn't installed in the image.
+     The app itself works fine.
+
+ docker logs cka-app --tail 50          Last 50 log lines of the app
+ docker logs -f cka-app                 Follow logs live (Ctrl+C to exit)
+     Use this to see tracebacks when /ask or /ingest fails.
+
+---------------------------------------------------------------------
+3. APPLYING CHANGES - WHICH COMMAND FOR WHICH CHANGE
+---------------------------------------------------------------------
+ Changed .py code           -> uvicorn --reload usually picks it up by itself.
+                               If not (OneDrive bind mounts sometimes miss saves):
+                               docker restart cka-app
+ Changed .env               -> docker compose up -d --force-recreate app
+                               (.env is read only when the container is CREATED;
+                                a plain restart does NOT reload it)
+ Changed requirements.txt   -> docker compose up -d --build app
+ Changed init.sql (schema)  -> docker compose down -v ; docker compose up -d ; re-ingest
+
+---------------------------------------------------------------------
+4. CHECKING ENV VARIABLES / KEYS WITHOUT PRINTING SECRETS
+---------------------------------------------------------------------
+ Is a key present INSIDE the container? (prints True/False only)
+   docker exec cka-app python -c "import os; print(bool(os.getenv('CO_API_KEY')))"
+
+ Show a NON-secret value (safe to print):
+   docker exec cka-app python -c "import os; print(os.getenv('RETRIEVAL_K'))"
+
+ Which variable NAMES exist in .env (from Windows, values hidden):
+   venv\Scripts\python.exe -c "from dotenv import dotenv_values; v=dotenv_values('.env'); print([(k, 'set' if x else 'EMPTY') for k,x in v.items()])"
+
+ Explanation:
+   docker exec <container> <cmd>  = run a command inside a running container.
+   If a key is in .env but False in the container -> you forgot --force-recreate,
+   or the variable name is different from what the library expects.
+   (Cohere: the SDK reads CO_API_KEY; langchain_cohere also accepts COHERE_API_KEY.)
+
+---------------------------------------------------------------------
+5. TESTING THE API FROM POWERSHELL
+---------------------------------------------------------------------
+ $r = Invoke-RestMethod -Method Post -Uri http://localhost:8000/ask `
+        -ContentType 'application/json' `
+        -Body '{"question":"How many PTO days can be carried forward?"}'
+ $r.answer             # the answer text
+ $r.contexts.Count     # how many chunks were sent to the LLM (= top_n with the reranker)
+ $r.sources            # source files
+
+ Or open http://localhost:8000/docs (Swagger UI) and use "Try it out".
+
+---------------------------------------------------------------------
+6. POSTGRES / PGVECTOR
+---------------------------------------------------------------------
+ pgAdmin: host localhost, port 5433, user postgres, password postgres.
+
+ From the terminal (replace <db> with the DB name from DATABASE_URL):
+   docker exec -it cka-db psql -U postgres -d <db>
+     \dt                                         list tables
+     SELECT count(*) FROM langchain_pg_embedding;   number of chunks (58 now)
+     SELECT langchain_metadata->>'source', count(*)
+       FROM langchain_pg_embedding GROUP BY 1;   chunks per source file
+     \q                                          quit
+
+ Clicking "Ingest" twice inserts DUPLICATE rows. To start clean:
+   TRUNCATE langchain_pg_embedding;   then ingest again.
+
+---------------------------------------------------------------------
+7. THE SEMANTIC CACHE (REDIS) - WHERE IT LIVES AND HOW I CLEARED IT
+---------------------------------------------------------------------
+ What it is:
+   rag.py calls set_llm_cache(RedisSemanticCache(...)). Every LLM call first embeds
+   the prompt (FastEmbed) and searches Redis for a similar stored prompt. If the vector
+   distance is below distance_threshold (0.1 = strict), the stored answer is returned
+   and DeepSeek is NOT called.
+
+ Where it is stored:
+   In the cka-redis container (in memory, persisted to the "redis-data" Docker volume).
+   - A search index named   llmcache
+   - One Redis HASH per cached answer, with keys that start with  llmcache
+     (fields include the prompt, the LLM response, and the prompt's vector)
+
+ How to observe it later:
+   A) GUI: open http://localhost:8001 (RedisInsight, included in redis-stack)
+      -> browse keys starting with "llmcache", click one to see prompt + response.
+   B) CLI:
+      docker exec cka-redis redis-cli FT._LIST              list search indexes (expect: llmcache)
+      docker exec cka-redis redis-cli FT.INFO llmcache      index details, incl. num_docs = cached entries
+      docker exec cka-redis redis-cli DBSIZE                total number of keys
+      docker exec cka-redis redis-cli --scan --pattern "llmcache*"   list cache keys
+      docker exec cka-redis redis-cli HGETALL <key>         show one entry (the vector shows as binary)
+
+ How I cleared it (order matters!):
+   docker exec cka-redis redis-cli FLUSHALL
+   docker restart cka-app
+   Wait until the app responds again (http://localhost:8000/docs).
+
+   Why this order: FLUSHALL deletes EVERYTHING in Redis, including the llmcache INDEX.
+   The app creates the index only at startup (when rag.py is imported). If you flush
+   AFTER the restart, /ask fails with "No such index llmcache" until the next restart.
+   Check:  docker exec cka-redis redis-cli FT._LIST   -> should print llmcache
+
+ When to clear it:
+   Before every evaluation after changing the prompt, retriever, reranker, k, or model.
+   Otherwise old cached answers come back and the eval measures the OLD pipeline.
+
+---------------------------------------------------------------------
+8. TESTING THE RERANKER ALONE (without the RAG chain)
+---------------------------------------------------------------------
+ docker exec cka-app python -c "from langchain_cohere import CohereRerank; from langchain_core.documents import Document; r=CohereRerank(model='rerank-multilingual-v3.0', top_n=2); out=r.compress_documents([Document(page_content='PTO carry-forward is capped at 6 days.'), Document(page_content='VPN must be restarted weekly.'), Document(page_content='Hotels must be 3 or 4 star.')], 'How many PTO days can I carry over?'); [print(round(d.metadata['relevance_score'],3), d.page_content) for d in out]"
+
+ What it does:
+   - Runs inside cka-app, so it uses the container's key (CO_API_KEY) and installed packages.
+   - Builds CohereRerank directly, the same object rag.py uses as base_compressor.
+   - Gives it 3 hand-written fake "chunks" (1 relevant, 2 irrelevant) and a question.
+   - compress_documents() = what ContextualCompressionRetriever calls internally:
+     sends the docs + query to Cohere, gets a relevance score for each, keeps the top_n.
+   - Prints score + text of the kept docs.
+
+ How to read the result:
+   0.992 PTO carry-forward is capped at 6 days.   <- correct doc first, score near 1
+   0.0   Hotels must be 3 or 4 star.               -> key + model work
+   Errors instead:
+     404 / model not found     -> wrong model name
+     401 / invalid api token   -> key missing / wrong / not in the container
+     429 Too Many Requests     -> trial-key rate limit; wait a minute
+
+---------------------------------------------------------------------
+9. RUNNING THE RAGAS EVAL (from Windows, not Docker)
+---------------------------------------------------------------------
+ The eval runs on Windows and calls the app at http://localhost:8000/ask.
+ From the app\ folder, in the VS Code terminal (it auto-loads .env because of
+ python.terminal.useEnvFile in .vscode/settings.json):
+   cd app
+   ..\venv\Scripts\python.exe eval_ragas.py
+
+ From a plain terminal that does NOT load .env (what I used):
+   cd app
+   $env:PYTHONIOENCODING='utf-8'          # so the emoji in the output prints on Windows
+   ..\venv\Scripts\python.exe -W ignore -c "from dotenv import load_dotenv; load_dotenv('../.env'); import runpy; runpy.run_path('eval_ragas.py', run_name='__main__')"
+     -W ignore      hide the RAGAS deprecation warnings
+     load_dotenv    puts .env variables (DEEPSEEK_API_KEY...) into this process only
+     runpy          then runs eval_ragas.py as if it were started directly
+
+ Before every eval: app is up, cache is flushed (section 7), only ONE eval runs at a time
+ (keep max_workers=4 and FastEmbed threads=2; higher load crashed the laptop before).
+
+---------------------------------------------------------------------
+10. QUICK "SOMETHING IS BROKEN" CHECKLIST
+---------------------------------------------------------------------
+ 1. docker ps                         -> are all 3 containers Up?
+ 2. docker logs cka-app --tail 50     -> traceback?
+ 3. Key present in the container?     (section 4)  -> if not: --force-recreate
+ 4. docker exec cka-redis redis-cli FT._LIST  -> llmcache exists?  if not: docker restart cka-app
+ 5. Code change not applied?          -> docker restart cka-app
