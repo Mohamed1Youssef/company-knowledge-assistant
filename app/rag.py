@@ -11,6 +11,7 @@ from langchain_classic.docstore.document import Document
 
 from langchain_core.outputs import Generation
 from langchain_redis import RedisSemanticCache
+from langsmith import traceable, get_current_run_tree
 
 from .utils import get_vector_store, embeddings   # embeddings = FastEmbed (reuse it anywhere the course uses OpenAIEmbeddings)
 
@@ -81,7 +82,7 @@ async def _get_chain(category: Optional[str]):
 
 async def _build_chain(category:Optional[str] = None):
     store=await get_vector_store()
-    search_kwargs={"k":int(os.getenv("RETRIEVAL_K",10))}
+    search_kwargs={"k":int(os.getenv("RETRIEVAL_K",20))}
     if category:
         search_kwargs["filter"]={"category":category}
 
@@ -99,6 +100,17 @@ async def _build_chain(category:Optional[str] = None):
     rag_chain=create_retrieval_chain(retriever,doc_chain)
     return rag_chain
 
+def _mark_run(**metadata) -> None:
+    """Attach metadata (e.g. cache_hit) to the current LangSmith trace, if tracing is on."""
+    run = get_current_run_tree()
+    if run is not None:
+        run.add_metadata(metadata)
+
+
+# @traceable makes EVERY call a LangSmith trace - including cache hits, which never run a LangChain
+# component and were therefore invisible before. On a miss, the retriever/rerank/LLM runs nest inside it.
+# Filter in LangSmith with: metadata.cache_hit = true / false
+@traceable(name="answer_with_docs", run_type="chain")
 async def answer_with_docs_async(question: str,category:Optional[str]=None) -> Tuple[str, List[str],List[str]]:
     scope = _cache_scope(category)
 
@@ -108,9 +120,12 @@ async def answer_with_docs_async(question: str,category:Optional[str]=None) -> T
         if cached:
             data = json.loads(cached[0].text)
             print(f"CACHE HIT ({scope}): {question}")
+            _mark_run(cache_hit=True, cache_scope=scope, category=category or "all")
             return data["answer"], data["sources"], data["contexts"]
     except Exception as e:   # Redis down / bad entry -> just answer normally
         print(f"CACHE LOOKUP FAILED: {e}")
+
+    _mark_run(cache_hit=False, cache_scope=scope, category=category or "all")
 
     # 2) Normal RAG pipeline
     chain=await _get_chain(category)
