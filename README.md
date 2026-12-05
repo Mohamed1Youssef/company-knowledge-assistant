@@ -1,9 +1,10 @@
-
 # Company Knowledge Assistant (RAG)
 
 A Retrieval-Augmented Generation (RAG) application designed to help employees access company knowledge through natural language questions.
 
-The assistant retrieves relevant information from internal documents — including policies, FAQs, employee handbooks, guides, and announcements — and generates grounded answers with supporting sources. When the available documents do not contain sufficient information, it explicitly responds with **"I don't know."**
+The assistant retrieves relevant information from internal documents — including policies, FAQs, employee handbooks, guides, and announcements — and generates grounded answers with supporting sources. When the available documents do not contain sufficient information, it explicitly responds with **"I don't know."** When they cover only part of a question, it answers that part and states what is not covered.
+
+![Question answered from company documents, with sources](docs/images/demo-answer.png)
 
 ## Key Features
 
@@ -74,6 +75,14 @@ The retrieval and generation process consists of:
 4. **Prompt Construction:** Combines the selected context with the employee's question and grounding instructions.
 5. **Answer Generation:** DeepSeek generates an answer based on the retrieved context.
 6. **Response Caching:** Stores the generated answer, sources, and contexts for future requests.
+
+#### Semantic cache in action
+
+The same question asked twice: the first request runs the full pipeline (**1.14 s**), the repeat is served from Redis (**0.01 s**). Every request is traced in LangSmith, with a `cache_hit` flag.
+
+![Repeated question answered from the FAQ category](docs/images/cache-example.png)
+
+![LangSmith traces: 1.14 s on a cache miss vs 0.01 s on a cache hit](docs/images/cache-latency-langsmith.png)
 
 ### 3. Optional Agent Architecture
 
@@ -196,24 +205,7 @@ Example request:
 }
 ```
 
-Set `category` to `null` to search across all available document categories.
-
-The response contains the following fields:
-
-| Field | Description |
-|---|---|
-| `answer` | Generated answer |
-| `sources` | Supporting document sources |
-| `contexts` | Retrieved context used for generation |
-
-### Ingestion Status
-
-The ingestion endpoint reports one of the following states:
-
-- `idle`
-- `running`
-- `succeeded`
-- `failed`
+Set `category` to `null` to search across all categories. The response contains `answer`, `sources` (document paths) and `contexts` (the retrieved chunks used for generation).
 
 ## RAG Evaluation
 
@@ -226,16 +218,21 @@ The evaluation dataset (`seed/qna_test.json`) contains 26 questions with referen
 - Partially answerable questions.
 - Questions that cannot be answered from the available knowledge base.
 
-### Evaluation Metrics
+### Results
 
-| Metric | Description | Baseline Score |
-|---|---|---:|
-| Faithfulness | Measures whether generated answers are supported by the retrieved context | 0.865 |
-| Answer Relevancy | Measures how relevant the generated answer is to the question | 0.772 |
-| Context Precision | Measures the relevance of retrieved document chunks | 0.775 |
-| Context Recall | Measures whether retrieval captures the information required to answer the question | 0.981 |
+| Metric | What it measures | Baseline<br/>(vector top 5) | **Current**<br/>(vector top 10 → rerank top 3) |
+|---|---|---:|---:|
+| Faithfulness | Answer is supported by the retrieved context | 0.865 | **0.959** |
+| Answer Relevancy | Answer addresses the question | 0.772 | **0.832** |
+| Context Precision | Retrieved chunks are relevant | 0.775 | **0.808** |
+| Context Recall | Retrieval found the information needed | 0.981 | **0.904** |
 
-> These results were obtained using DeepSeek as the evaluation judge across 26 questions, before introducing the Cohere reranking stage. They represent baseline performance rather than the current pipeline's measured performance.
+- Reranking mainly improved **faithfulness**: fewer, better chunks leave the model less irrelevant text to draw from.
+- Recall dropped because only 3 chunks reach the LLM. Raising the reranker's `top_n` to 5 did **not** recover it (same failing questions), so the missing facts are lost earlier, in vector search.
+- RAGAS gives **0 answer relevancy to correct "I don't know" answers** (unanswerable test questions), which lowers that average.
+- Re-scoring identical answers moved the averages by up to ±0.03, so smaller differences are judge noise.
+
+> DeepSeek is used as the judge. Clear the answer cache before an evaluation run, otherwise cached answers from earlier runs are scored.
 
 ### Running the Evaluation
 
@@ -254,6 +251,20 @@ cd app
 cd app
 ../venv/bin/python eval_ragas.py
 ```
+
+## Design Decisions
+
+Problems found while building and testing, and how they were solved:
+
+| Decision | Why |
+|---|---|
+| **Question-level cache** instead of LangChain's LLM-level cache | The LLM-level cache embeds the whole prompt (question + retrieved chunks). Questions that retrieve the same chunks look almost identical, so a PTO question received a cached *travel* answer. Now only the question is embedded, scoped per category. |
+| **Cache cleared after every ingest** | Cached answers can become wrong when documents change (a stale "I don't know" survived a re-ingest). |
+| **Idempotent ingestion** | Chunk IDs are deterministic (`uuid5(source, page, chunk#)`), so re-ingesting updates rows instead of duplicating them; chunks of deleted files are removed. |
+| **PDF text cleanup** | One PDF font made the extractor read `₹` as `I` (`I1,500/day`); fixed during ingestion. |
+| **Partial-answer prompt rule** | Without it the model answered the general part of a question and silently dropped conditions such as *"outside office hours"*. |
+| **One chain per category, built once** | Avoids creating new retriever, reranker and LLM clients on every request. |
+| **RAGAS with DeepSeek** | DeepSeek only accepts `n=1` completions, so the judge uses `bypass_n=True`; FastEmbed is wrapped so RAGAS can log its model name. Both previously made `answer_relevancy` return `nan`. |
 
 ## Optional: MCP Agent Mode
 
@@ -319,6 +330,7 @@ venv/bin/streamlit run app/agent/policy_agent.py
 ├── seed/
 │   ├── qna_test.json       # RAG evaluation dataset
 │   └── claim_data.json     # Sample employee expense claims
+├── docs/images/           # README screenshots
 ├── .env.example           # Environment configuration template
 ├── docker-compose.yml     # Container orchestration
 └── README.md
@@ -340,7 +352,7 @@ The main adaptations and extensions include:
 | LLM Integration | Replaced OpenAI with DeepSeek |
 | Embedding Generation | Introduced local FastEmbed embeddings to eliminate external embedding API costs |
 | Retrieval Optimization | Added Cohere semantic reranking |
-| Caching | Implemented category-aware, question-level semantic caching using Redis |
+| Caching | Implemented category-aware, question-level semantic caching using Redis, with cache hits traced in LangSmith |
 | Metadata Filtering | Added category-specific document retrieval |
 | Evaluation | Integrated RAGAS for systematic pipeline evaluation |
 | Agent Integration | Added an optional MCP-based expense compliance workflow |
